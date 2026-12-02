@@ -75,23 +75,26 @@ jobs:
           "sha=$upstream" >> $env:GITHUB_OUTPUT
           "target=$target" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          # Distinguish a missing release from an API or permissions failure.
-          $headers = @{
-            Authorization = "Bearer $env:GH_TOKEN"
-            Accept = 'application/vnd.github+json'
-          }
-          $response = Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GH_REPO/releases/tags/$tag" -Headers $headers -SkipHttpErrorCheck
-          if ($response.StatusCode -eq 404) {
-            "build=true" >> $env:GITHUB_OUTPUT
-          } elseif ($response.StatusCode -eq 200) {
-            $release = $response.Content | ConvertFrom-Json
-            $dll = @($release.assets | Where-Object { $_.name -eq 'HsMod-Windows-x64.zip' })
-            $needed = $release.draft -or $dll.Count -eq 0
-            "build=$($needed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          # List releases with the write-capable token so unpublished drafts are visible.
+          # A successful lookup with no match is normal on the initial build.
+          $release = $null
+          $page = 1
+          do {
+            $uri = "https://api.github.com/repos/$env:GH_REPO/releases?per_page=100&page=$page"
+            $releases = @(Invoke-RestMethod -Uri $uri -Headers $headers | ForEach-Object { $_ })
+            $release = $releases | Where-Object { $_.tag_name -ceq $tag } | Select-Object -First 1
+            $page++
+          } while (-not $release -and $releases.Count -eq 100)
+
+          $needed = $true
+          if ($release) {
+            $release | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath "$env:RUNNER_TEMP/hsmod-existing-release.json" -Encoding utf8
+            $bundle = @($release.assets | Where-Object { $_.name -eq 'HsMod-Windows-x64.zip' })
+            $needed = $release.draft -or $bundle.Count -eq 0
             if (-not $needed) { "Already published $tag; no build needed." >> $env:GITHUB_STEP_SUMMARY }
-          } else {
-            throw "Release lookup failed with HTTP $($response.StatusCode)"
           }
+          "build=$($needed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "release_exists=$(([bool]$release).ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Setup .NET
         if: steps.upstream.outputs.build == 'true'
@@ -207,16 +210,15 @@ jobs:
           TARGET_SHA: ${{ steps.upstream.outputs.target }}
           BEP_VERSION: ${{ steps.upstream.outputs.bep }}
           BUILD_NEEDED: ${{ steps.upstream.outputs.build }}
+          RELEASE_EXISTS: ${{ steps.upstream.outputs.release_exists }}
         run: |
           $ErrorActionPreference = 'Stop'
           $buildCommit = $env:TARGET_SHA
           $buildLog = "https://github.com/$env:GH_REPO/actions/runs/$env:GITHUB_RUN_ID"
-          $existingJson = gh release view "$env:RELEASE_TAG" --json body,targetCommitish
-          $exists = $LASTEXITCODE -eq 0
+          $exists = $env:RELEASE_EXISTS -eq 'true'
           if ($exists) {
-            $existing = $existingJson | ConvertFrom-Json
+            $existing = Get-Content -LiteralPath "$env:RUNNER_TEMP/hsmod-existing-release.json" -Raw | ConvertFrom-Json
             if ($env:BUILD_NEEDED -ne 'true') {
-              $match = [regex]::Match($existing.body, 'https://github\.com/[^/\s]+/[^/\s]+/commit/([a-f0-9]{40})')
               # Use the fork's original build commit, not the upstream commit or this notes-only update.
               $forkPattern = 'https://github\.com/' + [regex]::Escape($env:GH_REPO) + '/commit/([a-f0-9]{40})'
               $match = [regex]::Match($existing.body, $forkPattern)
@@ -273,10 +275,10 @@ jobs:
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
           RELEASE_TAG: ${{ steps.upstream.outputs.tag }}
           TARGET_SHA: ${{ steps.upstream.outputs.target }}
+          RELEASE_EXISTS: ${{ steps.upstream.outputs.release_exists }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release view "$env:RELEASE_TAG" --json id *> $null
-          if ($LASTEXITCODE -ne 0) {
+          if ($env:RELEASE_EXISTS -ne 'true') {
             gh release create "$env:RELEASE_TAG" --target "$env:TARGET_SHA" --draft --title "HsMod Windows x64 bundle $($env:UPSTREAM_SHA.Substring(0, 12))" --notes-file "$env:RUNNER_TEMP/release-notes.md"
             if ($LASTEXITCODE -ne 0) { throw 'Could not create draft release' }
           }
